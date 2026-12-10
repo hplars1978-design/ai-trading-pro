@@ -1,51 +1,35 @@
-# AI Trading Pro — MVP
+# AI Trading Pro 2.0
 
-A local Streamlit prototype for multi-market technical scanning and simulated trading.
+Streamlit MVP for multi-market technical scanning and ATR-based trade plans.
 
-## Included
-- Initial paper balance: 100,000 NOK
-- Instruments: NVDA, TSLA, Nasdaq 100 proxy (QQQ), gold, silver, BTC, ETH, EUR/USD, GBP/USD, USD/JPY
-- Indicators: EMA20/EMA50, RSI(14), MACD, optional VWAP
-- Rule-based BUY / SELL / WAIT signal scoring
-- Position sizing from a configurable risk percentage
-- Local paper positions, close trades, and trade journal
-- No live order execution and no eToro credentials required
+## Changes in 2.0
+- User-selected 0.5% risk budget (500 NOK on a 100,000 NOK simulated account).
+- Scans selected markets and ranks strongest BUY/SELL signals ahead of WAIT signals.
+- Stronger signal threshold: at least 3 technical points.
+- Reversal-aware RSI filter: blocks fresh BUY signals in oversold conditions and fresh SELL signals in overbought conditions; near-extreme readings require extra confirmation.
+- ATR-based illustrative stop-loss and three take-profit levels.
+- Indicative position-size calculation using a user-adjustable quote-currency-to-NOK conversion.
+- 5m, 15m, 30m, 1h and daily analysis intervals.
 
-## Run on a computer
+## Run
+```bash
+python -m venv .venv
+# Windows: .venv\\Scripts\\activate
+# macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-1. Install Python 3.10 or newer.
-2. Unzip this folder.
-3. In a terminal, enter this folder and run:
+## Deploy on Streamlit Community Cloud
+Upload `app.py`, `requirements.txt`, and `README.md` to the root of the GitHub repository. In Streamlit, deploy the repository's `main` branch with `app.py` as the main file.
 
-   ```bash
-   python -m venv .venv
-   # Windows: .venv\Scripts\activate
-   # macOS/Linux: source .venv/bin/activate
-   pip install -r requirements.txt
-   streamlit run app.py
-   ```
+## Important limitations
+- Market history is fetched from Yahoo Finance via yfinance. It is not guaranteed real-time, complete, or suitable for execution.
+- Nasdaq 100 is represented by QQQ, an ETF proxy.
+- This is a transparent rule-based technical scoring model, not a trained AI/ML prediction model.
+- ATR levels are illustrative planning levels, not forecasts or guaranteed execution prices.
+- Position sizing is only an estimate. It relies on manually editable currency conversion and does not model spreads, commissions, slippage, leverage, contract multipliers, margin, financing, or instrument-specific broker rules.
+- No orders are sent to eToro. No real-money trading or broker API is implemented.
+- Paper-trade order execution and persistent trade journaling are intentionally not enabled in this version.
 
-4. The app opens in your browser, normally at http://localhost:8501.
-
-## Data and limitations
-- Historical prices are fetched from Yahoo Finance using `yfinance`; availability, intervals, symbols, and delays are controlled by that provider.
-- QQQ is used as a Nasdaq-100 ETF proxy, not the index itself.
-- This MVP's "AI" label refers to a transparent rule-based signal engine, not a trained machine-learning model.
-- Paper trades are stored only in the current Streamlit session; they are not durable across server restarts or different sessions.
-- The position sizing calculation is a simplified estimate. It does not model currency conversion, leverage, spread, commissions, slippage, overnight fees, contract multipliers, or instrument-specific trading rules.
-- The daily loss limit is displayed as a risk setting but is not yet enforced against a persistent daily P/L ledger.
-
-## eToro integration — next development phase
-Official eToro API documentation:
-- https://builders.etoro.com/
-- https://api-portal.etoro.com/
-
-Do not paste API keys into ChatGPT or commit them to source control. The next integration phase should:
-1. Confirm API eligibility and scopes in the eToro API portal.
-2. Add credentials as server-side environment variables (`ETORO_API_KEY`, `ETORO_USER_KEY`).
-3. Implement read-only account and market-data calls first.
-4. Validate the official demo trading environment and order schemas.
-5. Add explicit demo-order confirmation, idempotency, audit logs, and hard risk limits.
-6. Keep live trading disabled until separately reviewed and explicitly enabled.
-
-No eToro endpoint is called by this MVP.
+Test thoroughly with historical data and demo/paper trading before considering any live trading.
