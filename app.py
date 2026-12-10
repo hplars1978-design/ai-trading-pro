@@ -9,7 +9,7 @@ import streamlit as st
 import yfinance as yf
 from streamlit_autorefresh import st_autorefresh
 
-st.set_page_config(page_title="AI Trading Pro 7.0", page_icon="📈", layout="wide")
+st.set_page_config(page_title="AI Trading Pro 8.0", page_icon="📈", layout="wide")
 
 ASSETS = {
     "NVDA": ("NVIDIA", "NVDA", "USD"),
@@ -202,10 +202,10 @@ def scan_one(label, interval, min_adx=18.0):
             "Reasons": "; ".join(reasons)}
 
 
-def run_backtest(label, interval, initial_equity, risk_pct, max_exposure_pct, friction_bps, min_adx):
+def run_backtest(label, interval, initial_equity, risk_pct, max_exposure_pct, friction_bps, min_adx, stop_atr_mult=1.5, reward_r=3.0, data_override=None):
     """Enkel historisk simulering: signal på barens slutt, inngang på neste bars åpning."""
     name, ticker, ccy = ASSETS[label]
-    raw = load_data(ticker, interval)
+    raw = data_override.copy() if data_override is not None else load_data(ticker, interval)
     if raw.empty or len(raw) < 100:
         return None, "For lite historikk til backtesting (minst 100 datapunkter kreves)."
     d = indicators(raw)
@@ -285,8 +285,8 @@ def run_backtest(label, interval, initial_equity, risk_pct, max_exposure_pct, fr
                 entry = float(bar["Open"]) if math.isfinite(float(bar["Open"])) else float(bar["Close"])
                 atr = float(prev["ATR"])
                 if atr > 0 and entry > 0:
-                    stop = entry - 1.5*atr if side == "BUY" else entry + 1.5*atr
-                    target = entry + 3*(1.5*atr) if side == "BUY" else entry - 3*(1.5*atr)
+                    stop = entry - float(stop_atr_mult)*atr if side == "BUY" else entry + float(stop_atr_mult)*atr
+                    target = entry + float(reward_r)*float(stop_atr_mult)*atr if side == "BUY" else entry - float(reward_r)*float(stop_atr_mult)*atr
                     risk_quote = (equity_now * risk_pct / 100) / fx
                     qty_risk = risk_quote / abs(entry-stop)
                     qty_exposure = ((equity_now * max_exposure_pct / 100) / fx) / entry
@@ -313,6 +313,52 @@ def run_backtest(label, interval, initial_equity, risk_pct, max_exposure_pct, fr
     result = pd.DataFrame(trades)
     curve = pd.DataFrame(equity_curve)
     return {"trades": result, "curve": curve, "final_equity": equity_now}, None
+
+
+def optimize_nvda_strategy(interval, initial_equity, risk_pct, max_exposure_pct, friction_bps, min_adx):
+    """Small parameter sweep with chronological train/test split; never ranks on test data."""
+    raw = load_data(ASSETS["NVDA"][1], interval)
+    if raw.empty or len(raw) < 180:
+        return None, "NVDA trenger minst 180 rå datapunkter for en meningsfull tidsdelt test. Velg gjerne 1 dag eller 1 time."
+    split = int(len(raw) * 0.70)
+    train_raw, test_raw = raw.iloc[:split].copy(), raw.iloc[split:].copy()
+    if len(test_raw) < 100:
+        return None, "Testperioden trenger minst 100 datapunkter. Velg et intervall med mer historikk."
+    rows = []
+    # Moderat grid: ATR-basert stop og mål. ADX-grensen beholdes fra brukerens innstilling.
+    for stop_mult in (1.2, 1.5, 1.8):
+        for reward_r in (1.5, 2.0, 3.0):
+            train, train_err = run_backtest("NVDA", interval, initial_equity, risk_pct,
+                max_exposure_pct, friction_bps, min_adx, stop_mult, reward_r, train_raw)
+            test, test_err = run_backtest("NVDA", interval, initial_equity, risk_pct,
+                max_exposure_pct, friction_bps, min_adx, stop_mult, reward_r, test_raw)
+            if train_err or test_err or train is None or test is None:
+                continue
+            tr = train["trades"]
+            te = test["trades"]
+            def stats(frame):
+                if frame.empty:
+                    return {"trades": 0, "net": 0.0, "pf": 0.0, "win": 0.0}
+                pnl = frame["P/L NOK"].astype(float)
+                gp = float(pnl[pnl > 0].sum())
+                gl = abs(float(pnl[pnl < 0].sum()))
+                return {"trades": len(frame), "net": float(pnl.sum()),
+                        "pf": gp/gl if gl > 0 else (99.0 if gp > 0 else 0.0),
+                        "win": float((pnl > 0).mean() * 100)}
+            a, b = stats(tr), stats(te)
+            # Train score favors positive expectancy and profit factor, while penalizing no trades.
+            train_score = (a["net"] / max(float(initial_equity), 1.0) * 100) + min(a["pf"], 3.0) * 4 + min(a["trades"], 30) * 0.15
+            rows.append({"Stop ATR": stop_mult, "Mål (R)": reward_r,
+                         "Treningshandler": a["trades"], "Trening netto (NOK)": a["net"],
+                         "Trening PF": a["pf"], "Trening treff %": a["win"],
+                         "Testhandler": b["trades"], "Test netto (NOK)": b["net"],
+                         "Test PF": b["pf"], "Test treff %": b["win"],
+                         "Rangering (trening)": train_score})
+    if not rows:
+        return None, "Ingen gyldige parameterkombinasjoner. Kontroller datatilgang og valutakurs."
+    result = pd.DataFrame(rows).sort_values("Rangering (trening)", ascending=False).reset_index(drop=True)
+    return {"table": result, "split_time": str(test_raw.index[0]),
+            "train_rows": len(train_raw), "test_rows": len(test_raw)}, None
 
 def opportunity_score(row):
     """Transparent ranking score; it ranks technical setups, not predicted returns."""
@@ -573,7 +619,7 @@ def perform_market_scan(chosen, scan_interval, adx_floor, trading_mode,
     return len(rows), len(qualified_rows)
 
 
-st.title("📈 AI Trading Pro 7.0")
+st.title("📈 AI Trading Pro 8.0")
 st.caption("Automatisk overvåking · Smart rangering · NVDA-strategimotor · Varsler · Delvis gevinstsikring · Samlet risikokontroll · Backtesting")
 st.warning("SIMULERING ONLY: Ingen ordre sendes til eToro eller andre meglere. Yahoo Finance-data kan være forsinket eller mangelfull. Signalene er regelbaserte tekniske filtre, ikke en prediktiv AI-modell eller investeringsråd. Handler lagres i en lokal SQLite-database; vedvarende lagring avhenger av hosting-leverandørens disk.")
 
@@ -606,13 +652,13 @@ with st.sidebar:
     st.caption("Risiko konverteres fra NOK til instrumentets noteringsvaluta. Valutakurs og friksjon er estimater; kontraktmultiplikatorer og faktiske meglerkostnader kan avvike.")
 
 if auto_refresh:
-    st_autorefresh(interval=int(refresh_seconds * 1000), key="ai_trading_pro_7_refresh")
+    st_autorefresh(interval=int(refresh_seconds * 1000), key="ai_trading_pro_8_refresh")
 
 if auto_refresh and auto_monitor and open_trades():
     with st.spinner("Kontrollerer åpne Paper Trading-handler..."):
         monitor_open_positions()
 
-tabs = st.tabs(["Oversikt", "AI Scanner", "Trade Plan", "Paper Trading", "Handelslogg", "Resultatanalyse", "Backtesting", "NVDA Lab"])
+tabs = st.tabs(["Oversikt", "AI Scanner", "Trade Plan", "Paper Trading", "Handelslogg", "Resultatanalyse", "Backtesting", "NVDA Lab", "NVDA Optimizer"])
 
 with tabs[0]:
     opened, closed = open_trades(), closed_trades()
@@ -776,7 +822,7 @@ with tabs[4]:
         cols = [c for c in ["id","Instrument","side","entry","stop","target","quantity","risk_nok","currency","status","mode","opened_at","closed_at","exit_price","pnl_nok","close_reason"] if c in log.columns]
         st.dataframe(log[cols],use_container_width=True,hide_index=True)
         st.download_button("Last ned komplett handelslogg (CSV)", log.to_csv(index=False).encode("utf-8"),
-                           file_name="ai_trading_pro_7_0_handelslogg.csv", mime="text/csv")
+                           file_name="ai_trading_pro_8_0_handelslogg.csv", mime="text/csv")
     st.caption("Handelsloggen lagres i SQLite på appens lokale disk. På hosting uten vedvarende disk kan databasen forsvinne ved omstart; bruk CSV-eksport som sikkerhetskopi.")
 
 with tabs[5]:
@@ -847,7 +893,7 @@ with tabs[6]:
             st.dataframe(bt_trades, use_container_width=True, hide_index=True)
             st.download_button("Last ned backtest-handelshistorikk (CSV)",
                                bt_trades.to_csv(index=False).encode("utf-8"),
-                               file_name="ai_trading_pro_7_0_backtest.csv",
+                               file_name="ai_trading_pro_8_0_backtest.csv",
                                mime="text/csv")
         else:
             st.info("Ingen handler oppfylte signalfilteret i den tilgjengelige historikken.")
@@ -892,3 +938,33 @@ with tabs[7]:
             st.caption("NVDA-strategien bruker samme signalmotor som markedsskanneren, men krever minimum ADX 20, MTF-bekreftelse og unngår svært utstrakt RSI. Den har ikke dokumentert lønnsomhet før separat historisk testing.")
     else:
         st.info("Trykk Analyser NVDA for å hente siste tilgjengelige data.")
+
+
+with tabs[8]:
+    st.subheader("NVDA Strategy Optimizer – historisk parameter-test")
+    st.caption("Tester ulike ATR-stop og gevinstmål på NVDA. Historikken deles kronologisk: første 70 % brukes til rangering, siste 30 % holdes utenfor rangeringen og vises som separat testperiode.")
+    opt_interval = st.selectbox("Historisk intervall for NVDA-optimalisering", ["1d", "1h"], index=0,
+        format_func=lambda x: {"1d":"1 dag", "1h":"1 time"}[x], key="nvda_opt_interval")
+    if st.button("Kjør NVDA-optimalisering", type="primary", key="run_nvda_optimizer"):
+        with st.spinner("Tester NVDA-parametere på historiske data. Dette kan ta litt tid..."):
+            opt, opt_err = optimize_nvda_strategy(opt_interval, equity, risk_pct, max_exposure,
+                                                   friction_bps, max(18.0, float(min_adx)))
+        st.session_state.nvda_optimizer_result = opt
+        st.session_state.nvda_optimizer_error = opt_err
+    if st.session_state.get("nvda_optimizer_error"):
+        st.warning(st.session_state.nvda_optimizer_error)
+    opt = st.session_state.get("nvda_optimizer_result")
+    if opt:
+        st.info(f"Treningsperiode: {opt['train_rows']} datapunkter · Separat testperiode: {opt['test_rows']} datapunkter · Testen starter {opt['split_time']}")
+        table = opt["table"]
+        best = table.iloc[0]
+        a, b, c = st.columns(3)
+        a.metric("Beste treningsoppsett", f"Stop {best['Stop ATR']:.1f} ATR / mål {best['Mål (R)']:.1f}R")
+        b.metric("Resultat i separat test", f"{best['Test netto (NOK)']:,.0f} NOK")
+        c.metric("Test Profit Factor", f"{best['Test PF']:.2f}")
+        st.dataframe(table.drop(columns=["Rangering (trening)"]), use_container_width=True, hide_index=True)
+        st.caption("Viktig: Parameterne velges kun etter treningsperioden. Testperioden er en kontroll, ikke en garanti. Hvis resultatet er svakt eller har få handler, bør oppsettet ikke brukes. Kostnader, spread, slippage, valuta og Yahoo Finance-data kan avvike fra faktisk handel.")
+        st.download_button("Last ned NVDA-optimalisering (CSV)", table.to_csv(index=False).encode("utf-8"),
+                           file_name="ai_trading_pro_8_0_nvda_optimizer.csv", mime="text/csv")
+    else:
+        st.info("Velg intervall og kjør optimaliseringen for å sammenligne NVDA-oppsett på historiske data.")
