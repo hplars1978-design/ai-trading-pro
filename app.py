@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="AI Trading Pro 3.1", page_icon="📈", layout="wide")
+st.set_page_config(page_title="AI Trading Pro 3.2", page_icon="📈", layout="wide")
 
 ASSETS = {
     "NVDA": ("NVIDIA", "NVDA", "USD"),
@@ -19,16 +19,11 @@ ASSETS = {
     "GBP/USD": ("British pound / US dollar", "GBPUSD=X", "USD"),
     "USD/JPY": ("US dollar / Japanese yen", "JPY=X", "JPY"),
 }
+FX_TO_NOK = {"USD": "USDNOK=X", "JPY": "JPYNOK=X"}
 
-# Temporary storage: survives Streamlit reruns in this browser session only.
-if "trades" not in st.session_state:
-    st.session_state.trades = []
-if "next_trade_id" not in st.session_state:
-    st.session_state.next_trade_id = 1
-if "scan_results" not in st.session_state:
-    st.session_state.scan_results = []
-if "qualified" not in st.session_state:
-    st.session_state.qualified = []
+for key, default in {"trades": [], "next_trade_id": 1, "scan_results": [], "qualified": []}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load_data(ticker, interval):
@@ -39,6 +34,21 @@ def load_data(ticker, interval):
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     return df.dropna()
+
+@st.cache_data(ttl=300, show_spinner=False)
+def quote_to_nok(currency):
+    if currency == "NOK":
+        return 1.0
+    ticker = FX_TO_NOK.get(currency)
+    if not ticker:
+        return None
+    data = yf.download(ticker, period="5d", interval="1d", progress=False, auto_adjust=True)
+    if data is None or data.empty:
+        return None
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+    value = float(data["Close"].dropna().iloc[-1])
+    return value if math.isfinite(value) and value > 0 else None
 
 def indicators(df):
     d = df.copy()
@@ -54,41 +64,67 @@ def indicators(df):
     d["ATR"] = tr.rolling(14).mean()
     macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
     d["MACD_H"] = macd - macd.ewm(span=9, adjust=False).mean()
+    d["EMA20_SLOPE"] = d["EMA20"].diff(3)
+    # ADX-style trend strength using directional movement.
+    up = h.diff()
+    down = -low.diff()
+    plus_dm = up.where((up > down) & (up > 0), 0.0)
+    minus_dm = down.where((down > up) & (down > 0), 0.0)
+    atr_smooth = tr.ewm(alpha=1/14, adjust=False).mean().replace(0, float("nan"))
+    plus_di = 100 * plus_dm.ewm(alpha=1/14, adjust=False).mean() / atr_smooth
+    minus_di = 100 * minus_dm.ewm(alpha=1/14, adjust=False).mean() / atr_smooth
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, float("nan"))
+    d["ADX"] = dx.ewm(alpha=1/14, adjust=False).mean()
     return d.dropna()
 
 def scan_one(label, interval):
     name, ticker, ccy = ASSETS[label]
     raw = load_data(ticker, interval)
-    if raw.empty or len(raw) < 55:
+    if raw.empty or len(raw) < 60:
         return None
     d = indicators(raw)
     if d.empty:
         return None
     x = d.iloc[-1]
     score, reasons = 0, []
-    if x.EMA20 > x.EMA50:
-        score += 1; reasons.append("EMA20 over EMA50")
+    trend_up = x.EMA20 > x.EMA50 and x.EMA20_SLOPE > 0
+    trend_down = x.EMA20 < x.EMA50 and x.EMA20_SLOPE < 0
+    if trend_up:
+        score += 2; reasons.append("EMA-trend opp")
+    elif trend_down:
+        score -= 2; reasons.append("EMA-trend ned")
     else:
-        score -= 1; reasons.append("EMA20 under EMA50")
+        reasons.append("EMA-trend blandet")
     if x.MACD_H > 0:
-        score += 1; reasons.append("MACD bullish")
+        score += 1; reasons.append("MACD positiv")
     else:
-        score -= 1; reasons.append("MACD bearish")
-    if x.RSI < 35:
-        score += 1; reasons.append("RSI oversold – mulig rekyl")
-    elif x.RSI > 65:
-        score -= 1; reasons.append("RSI overbought")
+        score -= 1; reasons.append("MACD negativ")
     if x.Close > x.EMA20:
-        score += 1
+        score += 1; reasons.append("Kurs over EMA20")
     else:
-        score -= 1
-    signal = "BUY" if score >= 3 else "SELL" if score <= -3 else "WAIT"
-    return {
-        "Instrument": label, "Name": name, "Ticker": ticker, "Signal": signal,
-        "Score": int(score), "Price": float(x.Close), "RSI": float(x.RSI),
-        "ATR": float(x.ATR), "EMA20": float(x.EMA20), "EMA50": float(x.EMA50),
-        "Reasons": "; ".join(reasons), "Currency": ccy,
-    }
+        score -= 1; reasons.append("Kurs under EMA20")
+    if 45 <= x.RSI <= 68:
+        score += 1; reasons.append("RSI støtter momentum")
+    elif 32 <= x.RSI < 45:
+        score -= 1; reasons.append("RSI svak")
+    elif x.RSI > 75:
+        score -= 1; reasons.append("RSI svært høy")
+    elif x.RSI < 25:
+        score += 0; reasons.append("RSI ekstremt lav – avventer rekyl")
+    if x.ADX >= 18:
+        score += 1 if trend_up else -1 if trend_down else 0
+        reasons.append(f"Trendstyrke ADX {x.ADX:.1f}")
+    else:
+        reasons.append(f"Svak trend ADX {x.ADX:.1f}")
+
+    # Quality gate: trend, momentum and price structure must agree.
+    buy_ok = score >= 4 and trend_up and x.MACD_H > 0 and x.Close > x.EMA20 and 35 <= x.RSI <= 72
+    sell_ok = score <= -4 and trend_down and x.MACD_H < 0 and x.Close < x.EMA20 and 28 <= x.RSI <= 65
+    signal = "BUY" if buy_ok else "SELL" if sell_ok else "WAIT"
+    return {"Instrument": label, "Name": name, "Ticker": ticker, "Signal": signal,
+            "Score": int(score), "Price": float(x.Close), "RSI": float(x.RSI),
+            "ATR": float(x.ATR), "ADX": float(x.ADX), "EMA20": float(x.EMA20),
+            "EMA50": float(x.EMA50), "Currency": ccy, "Reasons": "; ".join(reasons)}
 
 def open_trades():
     return [t for t in st.session_state.trades if t["status"] == "OPEN"]
@@ -96,51 +132,59 @@ def open_trades():
 def closed_trades():
     return [t for t in st.session_state.trades if t["status"] == "CLOSED"]
 
-def add_trade(sig, mode, equity, risk_pct, max_exposure_pct):
+def add_trade(sig, mode, equity, risk_pct, max_exposure_pct, friction_bps):
+    if sig["Signal"] not in ("BUY", "SELL"):
+        return False, "WAIT-signaler kan ikke åpnes."
     if any(t["Ticker"] == sig["Ticker"] and t["status"] == "OPEN" for t in st.session_state.trades):
         return False, "Det finnes allerede en åpen simulert handel i dette instrumentet."
     entry, atr = sig["Price"], sig["ATR"]
     if not math.isfinite(atr) or atr <= 0 or entry <= 0:
         return False, "Ugyldig kurs eller ATR – handelen ble ikke opprettet."
+    fx = quote_to_nok(sig["Currency"])
+    if fx is None:
+        return False, f"Mangler valutakurs for {sig['Currency']} til NOK. Handelen ble ikke opprettet."
     side = sig["Signal"]
     stop = entry - 1.5*atr if side == "BUY" else entry + 1.5*atr
     target = entry + 2*atr if side == "BUY" else entry - 2*atr
-    risk_budget = equity * risk_pct / 100
-    qty_by_risk = risk_budget / abs(entry-stop)
-    qty_by_exposure = (equity * max_exposure_pct / 100) / entry
+    risk_budget_nok = equity * risk_pct / 100
+    risk_budget_quote = risk_budget_nok / fx
+    qty_by_risk = risk_budget_quote / abs(entry-stop)
+    qty_by_exposure = ((equity * max_exposure_pct / 100) / fx) / entry
     qty = min(qty_by_risk, qty_by_exposure)
-    estimated_risk_quote = qty * abs(entry-stop)
-    trade = {
-        "id": st.session_state.next_trade_id, "Instrument": sig["Instrument"],
-        "Ticker": sig["Ticker"], "side": side, "entry": entry, "stop": stop,
-        "target": target, "quantity": qty, "risk_quote": estimated_risk_quote,
+    estimated_risk_nok = qty * abs(entry-stop) * fx
+    trade = {"id": st.session_state.next_trade_id, "Instrument": sig["Instrument"], "Ticker": sig["Ticker"],
+        "side": side, "entry": entry, "stop": stop, "target": target, "quantity": qty,
+        "risk_quote": qty * abs(entry-stop), "risk_nok": estimated_risk_nok, "fx_to_nok": fx,
         "currency": sig["Currency"], "status": "OPEN", "mode": mode,
-        "opened_at": datetime.now(timezone.utc).isoformat(),
-        "closed_at": None, "exit_price": None, "pnl_quote": None,
-        "note": sig["Reasons"],
-    }
+        "friction_bps": friction_bps, "opened_at": datetime.now(timezone.utc).isoformat(),
+        "closed_at": None, "exit_price": None, "pnl_quote": None, "pnl_nok": None,
+        "note": sig["Reasons"]}
     st.session_state.trades.append(trade)
     st.session_state.next_trade_id += 1
     return True, "Simulert handel åpnet."
 
-def close_trade(trade_id, price):
+def close_trade(trade_id, price, reason="Manuell lukking"):
     for t in st.session_state.trades:
         if t["id"] == trade_id and t["status"] == "OPEN":
             direction = 1 if t["side"] == "BUY" else -1
-            t["pnl_quote"] = (price-t["entry"]) * t["quantity"] * direction
+            gross = (price-t["entry"]) * t["quantity"] * direction
+            # Approximate round-trip friction on entry and exit notional.
+            costs = (t["entry"] + price) * t["quantity"] * (t["friction_bps"] / 10000)
+            net = gross - costs
+            t["gross_pnl_quote"] = gross
+            t["costs_quote"] = costs
+            t["pnl_quote"] = net
+            t["pnl_nok"] = net * t["fx_to_nok"]
             t["exit_price"] = price
+            t["close_reason"] = reason
             t["closed_at"] = datetime.now(timezone.utc).isoformat()
             t["status"] = "CLOSED"
             return True
     return False
 
-st.title("📈 AI Trading Pro 3.1")
-st.caption("Kvalitet fremfor kvantitet · Manuell og automatisk Paper Trading · Midlertidig øktlagring")
-st.warning(
-    "SIMULERING ONLY: Ingen ordre sendes til eToro eller andre meglere. "
-    "Markedsdata fra Yahoo Finance kan være forsinket, ufullstendig eller utilgjengelig. "
-    "Signalene er regelbaserte tekniske indikatorer, ikke en prediktiv AI-modell eller investeringsråd."
-)
+st.title("📈 AI Trading Pro 3.2")
+st.caption("Kvalitetsscore · Topp 3 muligheter · NOK-risikoberegning · Paper Trading · Øktlagring")
+st.warning("SIMULERING ONLY: Ingen ordre sendes til eToro eller andre meglere. Yahoo Finance-data kan være forsinket eller mangelfull. Signalene er regelbaserte tekniske filtre, ikke en prediktiv AI-modell eller investeringsråd.")
 
 with st.sidebar:
     st.header("Risikoinnstillinger")
@@ -150,30 +194,37 @@ with st.sidebar:
     mode = st.radio("Handelsmodus", ["Manuell godkjenning", "Automatisk Paper Trading"])
     interval = st.selectbox("Tradingintervall", ["5m", "15m", "1h", "1d"], index=0,
         format_func=lambda x: {"5m":"5 minutter", "15m":"15 minutter", "1h":"1 time", "1d":"1 dag"}[x])
-    st.metric("Maks risikobudsjett per handel", f"{equity*risk_pct/100:,.2f} NOK")
-    st.caption("Posisjonsrisiko vises i instrumentets noteringsvaluta. NOK-omregning er ikke inkludert.")
+    friction_bps = st.number_input("Estimert friksjon per side (bps)", min_value=0.0, max_value=100.0, value=5.0, step=1.0)
+    st.metric("Risikobudsjett per handel", f"{equity*risk_pct/100:,.2f} NOK")
+    st.caption("Risiko konverteres fra NOK til instrumentets noteringsvaluta. Valutakurs og friksjon er estimater; kontraktmultiplikatorer og faktiske meglerkostnader kan avvike.")
 
-tabs = st.tabs(["Oversikt", "AI Scanner", "Trade Plan", "Paper Trading", "Handelslogg"])
+tabs = st.tabs(["Oversikt", "AI Scanner", "Trade Plan", "Paper Trading", "Handelslogg", "Resultatanalyse"])
 
 with tabs[0]:
     opened, closed = open_trades(), closed_trades()
-    realized = sum(t["pnl_quote"] or 0 for t in closed)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Startkapital", f"{equity:,.0f} NOK")
-    c2.metric("Åpne handler", len(opened))
-    c3.metric("Realisert P/L (blandet valuta)", f"{realized:,.2f}")
+    realized_nok = sum(t.get("pnl_nok") or 0 for t in closed)
+    a,b,c,d = st.columns(4)
+    a.metric("Startkapital", f"{equity:,.0f} NOK")
+    b.metric("Åpne handler", len(opened))
+    c.metric("Lukkede handler", len(closed))
+    d.metric("Realisert netto P/L", f"{realized_nok:,.2f} NOK")
+    st.subheader("Dagens beste muligheter")
+    if st.session_state.qualified:
+        top = sorted(st.session_state.qualified, key=lambda r: abs(r["Score"]), reverse=True)[:3]
+        st.dataframe(pd.DataFrame(top)[["Instrument","Signal","Score","Price","Currency","RSI","ADX"]], use_container_width=True, hide_index=True)
+    else:
+        st.info("Kjør en markedsskanning for å fylle listen over beste muligheter.")
     st.subheader("Systemstatus")
-    st.write("Lagring: **Midlertidig Streamlit-økt**")
-    st.write("Handelsmodus:", mode, "· Risiko:", f"{risk_pct:.2f}%")
-    st.info("Handler og skanneresultater beholdes ved vanlige sideoppdateringer i samme økt, men kan forsvinne når økten avsluttes eller appen startes på nytt. Permanent lagring legges til senere.")
+    st.write("Lagring: **Midlertidig Streamlit-økt** – permanent database er fortsatt utsatt.")
+    st.write("Modus:", mode, "· Risiko:", f"{risk_pct:.2f}%", "· Maks eksponering:", f"{max_exposure}%")
+    st.caption("Resultater og handler kan forsvinne når Streamlit-økten avsluttes eller starter på nytt.")
 
 with tabs[1]:
     st.subheader("AI Market Scanner – kvalitet fremfor kvantitet")
-    chosen = st.multiselect("Velg instrumenter", list(ASSETS.keys()),
-        default=["NVDA","Tesla","Nasdaq 100 (QQQ)","Gull","Sølv","Bitcoin","Ethereum","EUR/USD","GBP/USD","USD/JPY"])
+    chosen = st.multiselect("Velg instrumenter", list(ASSETS.keys()), default=list(ASSETS.keys()))
     if st.button("Kjør markedsskanning", type="primary"):
         rows = []
-        with st.spinner("Henter markedsdata og beregner signaler..."):
+        with st.spinner("Henter data og vurderer trend, momentum og kvalitet..."):
             for label in chosen:
                 try:
                     result = scan_one(label, interval)
@@ -182,19 +233,18 @@ with tabs[1]:
                 except Exception as exc:
                     st.caption(f"{label}: data utilgjengelig ({exc})")
         st.session_state.scan_results = rows
-        st.session_state.qualified = [r for r in rows if abs(r["Score"]) >= 3 and r["Signal"] in ("BUY","SELL")]
+        st.session_state.qualified = [r for r in rows if r["Signal"] in ("BUY","SELL")]
     rows = st.session_state.scan_results
     if rows:
-        df = pd.DataFrame(rows).sort_values("Score", key=lambda s: s.abs(), ascending=False)
-        st.dataframe(df[["Instrument","Signal","Score","Price","Currency","RSI","ATR","EMA20","EMA50"]], use_container_width=True, hide_index=True)
-        qualified = st.session_state.qualified
+        ordered = sorted(rows, key=lambda r: abs(r["Score"]), reverse=True)
+        st.dataframe(pd.DataFrame(ordered)[["Instrument","Signal","Score","Price","Currency","RSI","ADX","ATR"]], use_container_width=True, hide_index=True)
         st.subheader("Kvalifiserte signaler")
-        if qualified:
-            st.dataframe(pd.DataFrame(qualified)[["Instrument","Signal","Score","Price","Currency","RSI","ATR"]], use_container_width=True, hide_index=True)
+        if st.session_state.qualified:
+            best = sorted(st.session_state.qualified, key=lambda r: abs(r["Score"]), reverse=True)[:3]
+            st.dataframe(pd.DataFrame(best)[["Instrument","Signal","Score","Price","Currency","RSI","ADX","Reasons"]], use_container_width=True, hide_index=True)
+            st.caption("Topp 3 rangeres etter absolutt score. Kvalitetsfilteret krever at trend, MACD og kursstruktur peker samme vei.")
         else:
-            st.info("Ingen signaler oppfyller kvalitetsfilteret akkurat nå.")
-    else:
-        st.info("Velg instrumenter og kjør markedsskanning. Kun score ≥ +3 eller ≤ -3 kvalifiserer.")
+            st.info("Ingen signaler passerte kvalitetsfilteret. Det er normalt at skanneren står uten handler.")
 
 with tabs[2]:
     st.subheader("Trade Plan")
@@ -206,31 +256,35 @@ with tabs[2]:
         entry, atr, buy = sig["Price"], sig["ATR"], sig["Signal"] == "BUY"
         stop = entry - 1.5*atr if buy else entry + 1.5*atr
         target = entry + 2*atr if buy else entry - 2*atr
-        risk_budget = equity*risk_pct/100
-        qty = min(risk_budget/abs(entry-stop), (equity*max_exposure/100)/entry)
-        st.metric("Siste observerte kurs", f'{entry:.5f} {sig["Currency"]}')
-        a,b,c = st.columns(3)
-        a.metric("Stop-loss", f"{stop:.5f}")
-        b.metric("Take Profit 2", f"{target:.5f}")
-        c.metric("Estimert størrelse", f"{qty:.5f}")
-        st.write(f'Retning: **{sig["Signal"]}** · Score: **{sig["Score"]}** · Estimert risiko: **{qty*abs(entry-stop):.2f} {sig["Currency"]}**')
-        st.caption("Viktig: Risikoen over er i instrumentets noteringsvaluta, ikke NOK. Kontraktmultiplikatorer, valutakonvertering, spread, kurtasje og slippage er ikke modellert. Ikke bruk størrelsen som ordregrunnlag.")
-        if mode == "Manuell godkjenning":
-            if st.button("Godkjenn og åpne simulert handel", type="primary"):
-                ok, msg = add_trade(sig, "Manuell", equity, risk_pct, max_exposure)
-                (st.success if ok else st.warning)(msg)
-                if ok: st.rerun()
+        fx = quote_to_nok(sig["Currency"])
+        if fx is None:
+            st.error(f"Valutakurs for {sig['Currency']} til NOK er utilgjengelig. Størrelse kan ikke beregnes sikkert.")
         else:
-            st.info("Automatisk modus: åpner kvalifiserte signaler i Paper Trading når du trykker på knappen nedenfor. Ingen ekte ordre sendes.")
-            if st.button("Utfør automatisk Paper Trading", type="primary"):
-                count = 0
-                for s in qualified:
-                    ok, _ = add_trade(s, "Automatisk", equity, risk_pct, max_exposure)
-                    count += int(ok)
-                st.success(f"{count} nye simulerte handler åpnet. Doble åpne posisjoner ble hoppet over.")
-                st.rerun()
+            risk_nok = equity*risk_pct/100
+            qty = min((risk_nok/fx)/abs(entry-stop), ((equity*max_exposure/100)/fx)/entry)
+            st.metric("Siste observerte kurs", f'{entry:.5f} {sig["Currency"]}')
+            x,y,z = st.columns(3)
+            x.metric("Stop-loss (1,5 ATR)", f"{stop:.5f}")
+            y.metric("Take Profit 2 (2 ATR)", f"{target:.5f}")
+            z.metric("Estimert størrelse", f"{qty:.5f}")
+            st.write(f"Retning: **{sig['Signal']}** · Score: **{sig['Score']}** · Estimert risiko: **{qty*abs(entry-stop)*fx:,.2f} NOK**")
+            st.caption("Beregningen omregner risikobudsjettet til noteringsvaluta. Den er fortsatt et estimat: kontraktmultiplikatorer, margin, spread, kurtasje, finansiering og faktisk slippage kan avvike.")
+            if mode == "Manuell godkjenning":
+                if st.button("Godkjenn og åpne simulert handel", type="primary"):
+                    ok,msg = add_trade(sig,"Manuell",equity,risk_pct,max_exposure,friction_bps)
+                    (st.success if ok else st.warning)(msg)
+                    if ok: st.rerun()
+            else:
+                st.info("Automatisk Paper Trading åpner kun kvalifiserte signaler når du trykker på knappen. Ingen ekte ordre sendes.")
+                if st.button("Utfør automatisk Paper Trading", type="primary"):
+                    count = 0
+                    for s in sorted(qualified,key=lambda r: abs(r["Score"]),reverse=True)[:3]:
+                        ok,_ = add_trade(s,"Automatisk",equity,risk_pct,max_exposure,friction_bps)
+                        count += int(ok)
+                    st.success(f"{count} nye simulerte handler åpnet. Maks tre per kjøring.")
+                    st.rerun()
     else:
-        st.info("Kjør markedsskanning og velg et kvalifisert signal først.")
+        st.info("Kjør markedsskanning. Trade Plan viser bare signaler som består kvalitetsfilteret.")
 
 with tabs[3]:
     st.subheader("Paper Trading – åpen simulering")
@@ -244,9 +298,9 @@ with tabs[3]:
                 hit_stop = (trade["side"] == "BUY" and price <= trade["stop"]) or (trade["side"] == "SELL" and price >= trade["stop"])
                 hit_target = (trade["side"] == "BUY" and price >= trade["target"]) or (trade["side"] == "SELL" and price <= trade["target"])
                 if hit_stop:
-                    close_trade(trade["id"], trade["stop"]); closed_count += 1
+                    close_trade(trade["id"],trade["stop"],"Stop-loss"); closed_count += 1
                 elif hit_target:
-                    close_trade(trade["id"], trade["target"]); closed_count += 1
+                    close_trade(trade["id"],trade["target"],"Take-profit"); closed_count += 1
             except Exception:
                 continue
         st.success(f"Kontrollerte {checked} posisjon(er). Lukket {closed_count} ved stop-loss eller take-profit.")
@@ -258,30 +312,47 @@ with tabs[3]:
         with st.container(border=True):
             st.markdown(f'**#{trade["id"]} · {trade["Instrument"]} · {trade["side"]}**')
             st.write(f'Inngang: {trade["entry"]:.5f} {trade["currency"]} · Stop: {trade["stop"]:.5f} · Mål: {trade["target"]:.5f}')
-            st.write(f'Størrelse: {trade["quantity"]:.5f} · Estimert risiko: {trade["risk_quote"]:.2f} {trade["currency"]} · Modus: {trade["mode"]}')
-            if st.button(f'Lukk simulert handel #{trade["id"]}', key=f'close_{trade["id"]}'):
+            st.write(f'Størrelse: {trade["quantity"]:.5f} · Estimert risiko: {trade["risk_nok"]:.2f} NOK · Modus: {trade["mode"]}')
+            if st.button(f'Lukk simulert handel #{trade["id"]}',key=f'close_{trade["id"]}'):
                 try:
-                    data = load_data(trade["Ticker"], interval)
+                    data = load_data(trade["Ticker"],interval)
                     if not data.empty:
-                        close_trade(trade["id"], float(data["Close"].iloc[-1]))
+                        close_trade(trade["id"],float(data["Close"].iloc[-1]),"Manuell lukking")
                         st.success("Simulert handel lukket."); st.rerun()
-                    else:
-                        st.error("Kunne ikke hente siste kurs. Handelen er fortsatt åpen.")
-                except Exception as exc:
-                    st.error(f"Kunne ikke lukke handelen: {exc}")
-    st.caption("Posisjoner kontrolleres bare når du trykker Oppdater. Appen kjører ikke kontinuerlig i bakgrunnen.")
+                    else: st.error("Kunne ikke hente siste kurs. Handelen er fortsatt åpen.")
+                except Exception as exc: st.error(f"Kunne ikke lukke handelen: {exc}")
+    st.caption("Posisjoner kontrolleres bare når du trykker Oppdater. Ingen kontinuerlig bakgrunnsovervåking.")
 
 with tabs[4]:
     st.subheader("Handelslogg")
-    history = st.session_state.trades
-    if not history:
+    if not st.session_state.trades:
         st.info("Ingen handler registrert ennå.")
     else:
-        log = pd.DataFrame(history)
-        st.dataframe(log[["id","Instrument","side","entry","stop","target","quantity","risk_quote","currency","status","mode","opened_at","closed_at","exit_price","pnl_quote"]], use_container_width=True, hide_index=True)
-        closed = closed_trades()
-        if closed:
-            wins = sum(1 for t in closed if (t["pnl_quote"] or 0) > 0)
-            st.metric("Treffprosent på lukkede handler", f"{wins/len(closed)*100:.1f}%", f"{wins} av {len(closed)} vinnere")
-            st.caption("P/L summeres ikke til NOK fordi handler kan være i ulike noteringsvalutaer.")
-            st.metric("Antall lukkede handler", len(closed))
+        log = pd.DataFrame(st.session_state.trades)
+        cols = [c for c in ["id","Instrument","side","entry","stop","target","quantity","risk_nok","currency","status","mode","opened_at","closed_at","exit_price","pnl_nok","close_reason"] if c in log.columns]
+        st.dataframe(log[cols],use_container_width=True,hide_index=True)
+
+with tabs[5]:
+    st.subheader("Resultatanalyse")
+    closed = closed_trades()
+    if not closed:
+        st.info("Resultatanalyse vises når minst én simulert handel er lukket.")
+    else:
+        wins = [t for t in closed if (t.get("pnl_nok") or 0) > 0]
+        losses = [t for t in closed if (t.get("pnl_nok") or 0) < 0]
+        net = sum(t.get("pnl_nok") or 0 for t in closed)
+        gross_profit = sum(t.get("pnl_nok") or 0 for t in wins)
+        gross_loss = abs(sum(t.get("pnl_nok") or 0 for t in losses))
+        profit_factor = gross_profit/gross_loss if gross_loss else float("inf")
+        a,b,c,d = st.columns(4)
+        a.metric("Treffprosent",f"{len(wins)/len(closed)*100:.1f}%")
+        b.metric("Netto P/L",f"{net:,.2f} NOK")
+        c.metric("Profit factor", "∞" if math.isinf(profit_factor) else f"{profit_factor:.2f}")
+        d.metric("Lukkede handler",len(closed))
+        curve = pd.Series([0]+[t.get("pnl_nok") or 0 for t in closed]).cumsum()
+        drawdown = curve - curve.cummax()
+        st.metric("Maks drawdown i lukket handelssekvens",f"{abs(float(drawdown.min())):,.2f} NOK")
+        st.caption("Treffprosent og profit factor gjelder bare lukkede Paper Trading-handler i denne Streamlit-økten. Maks drawdown er beregnet fra lukkede handler i rekkefølge, ikke intradag mark-to-market. Historikken forsvinner ved ny økt.")
+        by_ccy = pd.DataFrame(closed).groupby("currency").agg(handler=("id","count"), netto_resultat_quote=("pnl_quote","sum")).reset_index()
+        st.write("Resultat per noteringsvaluta (ikke summer direkte på tvers av valutaer):")
+        st.dataframe(by_ccy,use_container_width=True,hide_index=True)
