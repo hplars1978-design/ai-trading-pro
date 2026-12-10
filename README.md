@@ -1,35 +1,25 @@
-# AI Trading Pro 2.0
+# AI Trading Pro 3.0
 
-Streamlit MVP for multi-market technical scanning and ATR-based trade plans.
+Streamlit-based multi-market scanner and paper-trading prototype.
 
-## Changes in 2.0
-- User-selected 0.5% risk budget (500 NOK on a 100,000 NOK simulated account).
-- Scans selected markets and ranks strongest BUY/SELL signals ahead of WAIT signals.
-- Stronger signal threshold: at least 3 technical points.
-- Reversal-aware RSI filter: blocks fresh BUY signals in oversold conditions and fresh SELL signals in overbought conditions; near-extreme readings require extra confirmation.
-- ATR-based illustrative stop-loss and three take-profit levels.
-- Indicative position-size calculation using a user-adjustable quote-currency-to-NOK conversion.
-- 5m, 15m, 30m, 1h and daily analysis intervals.
+## Features
+- Manual approval and automatic Paper Trading modes.
+- Quality-first signals: full EMA/MACD/VWAP agreement and RSI 35–65.
+- 0.5% risk budget per trade, with a 20% default notional exposure cap.
+- ATR-based stop-loss and three take-profit levels.
+- Paper positions close at stop-loss or TP2 when a new scan supplies prices, or can be closed manually.
+- Estimated transaction friction buffer.
 
-## Run
-```bash
-python -m venv .venv
-# Windows: .venv\\Scripts\\activate
-# macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-streamlit run app.py
-```
-
-## Deploy on Streamlit Community Cloud
-Upload `app.py`, `requirements.txt`, and `README.md` to the root of the GitHub repository. In Streamlit, deploy the repository's `main` branch with `app.py` as the main file.
+## Deploy
+1. Upload `app.py`, `requirements.txt`, and `README.md` to the root of the GitHub repository.
+2. In Streamlit Community Cloud, set the main file to `app.py`.
+3. Reboot the app after deployment.
 
 ## Important limitations
-- Market history is fetched from Yahoo Finance via yfinance. It is not guaranteed real-time, complete, or suitable for execution.
-- Nasdaq 100 is represented by QQQ, an ETF proxy.
-- This is a transparent rule-based technical scoring model, not a trained AI/ML prediction model.
-- ATR levels are illustrative planning levels, not forecasts or guaranteed execution prices.
-- Position sizing is only an estimate. It relies on manually editable currency conversion and does not model spreads, commissions, slippage, leverage, contract multipliers, margin, financing, or instrument-specific broker rules.
-- No orders are sent to eToro. No real-money trading or broker API is implemented.
-- Paper-trade order execution and persistent trade journaling are intentionally not enabled in this version.
-
-Test thoroughly with historical data and demo/paper trading before considering any live trading.
+- Paper trading only. No broker connection or live order execution.
+- Data is supplied by Yahoo Finance through yfinance and may be delayed, incomplete, unavailable, or subject to provider restrictions.
+- FX conversion defaults are estimates. Update them before simulation.
+- Open positions and logs live in Streamlit session state and may be lost when the session restarts.
+- Auto mode only evaluates and opens trades when the user runs a market scan; it is not a continuously running background bot.
+- The friction model is a simplified estimate, not a broker-specific fee/spread model.
+- The strategy is rule-based, not a trained AI model. Backtesting and forward testing are required before relying on it.
