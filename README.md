@@ -1,25 +1,26 @@
-# AI Trading Pro 3.0
+# AI Trading Pro 3.1 — midlertidig lagring
 
-Streamlit-based multi-market scanner and paper-trading prototype.
+Denne utgaven støtter manuell godkjenning og automatisk Paper Trading via valgbryter.
+Startkapital er 100 000 NOK, standardrisiko 0,5 % og standard maksimal eksponering 20 %.
 
-## Features
-- Manual approval and automatic Paper Trading modes.
-- Quality-first signals: full EMA/MACD/VWAP agreement and RSI 35–65.
-- 0.5% risk budget per trade, with a 20% default notional exposure cap.
-- ATR-based stop-loss and three take-profit levels.
-- Paper positions close at stop-loss or TP2 when a new scan supplies prices, or can be closed manually.
-- Estimated transaction friction buffer.
+## Kjør lokalt
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-## Deploy
-1. Upload `app.py`, `requirements.txt`, and `README.md` to the root of the GitHub repository.
-2. In Streamlit Community Cloud, set the main file to `app.py`.
-3. Reboot the app after deployment.
+## Publisering på Streamlit Community Cloud
+Last opp `app.py` og `requirements.txt` til GitHub, og velg `app.py` som hovedfil ved deploy.
 
-## Important limitations
-- Paper trading only. No broker connection or live order execution.
-- Data is supplied by Yahoo Finance through yfinance and may be delayed, incomplete, unavailable, or subject to provider restrictions.
-- FX conversion defaults are estimates. Update them before simulation.
-- Open positions and logs live in Streamlit session state and may be lost when the session restarts.
-- Auto mode only evaluates and opens trades when the user runs a market scan; it is not a continuously running background bot.
-- The friction model is a simplified estimate, not a broker-specific fee/spread model.
-- The strategy is rule-based, not a trained AI model. Backtesting and forward testing are required before relying on it.
+## Viktig om lagring
+Denne versjonen lagrer handler i `st.session_state`. Data overlever vanlige reruns i samme Streamlit-økt, men kan forsvinne når økten avsluttes eller appen startes på nytt. Permanent database (for eksempel PostgreSQL/Supabase) er bevisst utsatt til en senere versjon.
+
+## Begrensninger og risiko
+- Kun simulering. Ingen tilkobling til eToro og ingen ekte ordre.
+- Yahoo Finance-data kan være forsinket, ufullstendig eller utilgjengelig.
+- Signalene er regelbaserte tekniske heuristikker, ikke en trent AI-modell.
+- Risiko og posisjonsstørrelse vises i instrumentets noteringsvaluta. Valutakonvertering, kontraktmultiplikatorer, spread, kurtasje og slippage er ikke fullt modellert. Ikke bruk beregningene som ordregrunnlag.
+- Åpne posisjoner vurderes bare når brukeren trykker «Oppdater posisjoner»; ingen kontinuerlig bakgrunnsovervåking.
+- Eksisterende handler fra tidligere versjoner importeres ikke.
