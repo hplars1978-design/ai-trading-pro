@@ -1,5 +1,3 @@
-
-
 import math
 import sqlite3
 import json
@@ -10,7 +8,7 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="AI Trading Pro 5.0", page_icon="📈", layout="wide")
+st.set_page_config(page_title="AI Trading Pro 6.0", page_icon="📈", layout="wide")
 
 ASSETS = {
     "NVDA": ("NVIDIA", "NVDA", "USD"),
@@ -315,6 +313,44 @@ def run_backtest(label, interval, initial_equity, risk_pct, max_exposure_pct, fr
     curve = pd.DataFrame(equity_curve)
     return {"trades": result, "curve": curve, "final_equity": equity_now}, None
 
+def opportunity_score(row):
+    """Transparent ranking score; it ranks technical setups, not predicted returns."""
+    if row.get("Signal") not in ("BUY", "SELL"):
+        return 0
+    score = abs(float(row.get("Score", 0))) * 10
+    score += 15 if row.get("Quality") == "A" else 7 if row.get("Quality") == "B" else 0
+    score += 20 if row.get("MTF Agreement") == "YES" else 0
+    score += min(float(row.get("ADX", 0)), 40) * 0.5
+    rsi = float(row.get("RSI", 50))
+    if row.get("Signal") == "BUY":
+        score += max(0, 10 - abs(rsi - 55) * 0.35)
+    else:
+        score += max(0, 10 - abs(rsi - 45) * 0.35)
+    return round(score, 1)
+
+def nvda_strategy(interval, min_adx=20.0):
+    """Dedicated stricter NVDA setup using the selected interval plus higher timeframe context."""
+    result = scan_one("NVDA", interval, min_adx)
+    if not result:
+        return {"status": "UNAVAILABLE", "message": "Fant ikke nok NVDA-data for valgt intervall."}
+    result["Opportunity Score"] = opportunity_score(result)
+    if result["Signal"] == "WAIT":
+        return {"status": "WAIT", "result": result,
+                "message": "NVDA oppfyller ikke alle trend-, momentum- og styrkekravene akkurat nå."}
+    if result.get("MTF Agreement") != "YES":
+        return {"status": "WAIT", "result": result,
+                "message": "NVDA-signalet mangler bekreftelse fra høyere tidsramme."}
+    # NVDA-specific volatility guard: avoid chasing very extended RSI readings.
+    rsi = result["RSI"]
+    if result["Signal"] == "BUY" and rsi > 68:
+        return {"status": "WAIT", "result": result,
+                "message": "Kjøpssignalet er for utstrakt (RSI over 68); vent på bedre inngang."}
+    if result["Signal"] == "SELL" and rsi < 32:
+        return {"status": "WAIT", "result": result,
+                "message": "Salgssignalet er for utstrakt (RSI under 32); vent på bedre inngang."}
+    return {"status": result["Signal"], "result": result,
+            "message": "NVDA-oppsettet består de strengere trend- og MTF-filtrene. Bekreft kurs og risiko før simulering."}
+
 def open_trades():
     return [t for t in st.session_state.trades if t["status"] == "OPEN"]
 
@@ -324,14 +360,29 @@ def closed_trades():
 def daily_realized_pnl_nok():
     today = datetime.now(timezone.utc).date()
     total = 0.0
-    for trade in closed_trades():
-        stamp = trade.get("closed_at")
-        if stamp:
+    for trade in st.session_state.trades:
+        if trade.get("status") == "CLOSED":
+            stamp = trade.get("closed_at")
             try:
-                if datetime.fromisoformat(stamp).date() == today:
+                if stamp and datetime.fromisoformat(stamp).date() == today:
                     total += float(trade.get("pnl_nok") or 0)
             except (TypeError, ValueError):
-                continue
+                pass
+        else:
+            for part in trade.get("partial_exits", []):
+                try:
+                    if datetime.fromisoformat(part["time"]).date() == today:
+                        total += float(part.get("pnl_quote", 0)) * float(trade.get("fx_to_nok", 1))
+                except (KeyError, TypeError, ValueError):
+                    continue
+    return total
+
+def current_open_risk_nok():
+    total = 0.0
+    for trade in open_trades():
+        remaining = float(trade.get("remaining_qty", trade.get("quantity", 0)))
+        stop_distance = abs(float(trade.get("entry", 0)) - float(trade.get("stop", 0)))
+        total += remaining * stop_distance * float(trade.get("fx_to_nok", 1))
     return total
 
 def add_trade(sig, mode, equity, risk_pct, max_exposure_pct, friction_bps):
@@ -364,7 +415,7 @@ def add_trade(sig, mode, equity, risk_pct, max_exposure_pct, friction_bps):
     qty = min(qty_by_risk, qty_by_exposure)
     estimated_risk_nok = qty * abs(entry-stop) * fx
     max_total_open_risk = equity * float(st.session_state.get("max_total_open_risk_pct", 2.0)) / 100
-    current_open_risk = sum(float(t.get("risk_nok", 0)) for t in open_trades())
+    current_open_risk = current_open_risk_nok()
     if current_open_risk + estimated_risk_nok > max_total_open_risk:
         return False, f"Samlet åpen risiko ville overstige grensen på {st.session_state.get('max_total_open_risk_pct', 2.0):.1f} % av egenkapitalen."
     # Trade Plan viser tre delmål ved henholdsvis 1R, 2R og 3R.
@@ -375,6 +426,8 @@ def add_trade(sig, mode, equity, risk_pct, max_exposure_pct, friction_bps):
     trade = {"id": st.session_state.next_trade_id, "Instrument": sig["Instrument"], "Ticker": sig["Ticker"],
         "side": side, "entry": entry, "stop": stop, "tp1": tp1, "tp2": tp2, "target": target, "quantity": qty,
         "risk_quote": qty * abs(entry-stop), "risk_nok": estimated_risk_nok, "fx_to_nok": fx,
+        "remaining_qty": qty, "tp1_done": False, "tp2_done": False,
+        "realized_partial_quote": 0.0, "realized_partial_nok": 0.0,
         "currency": sig["Currency"], "status": "OPEN", "mode": mode,
         "friction_bps": friction_bps, "opened_at": datetime.now(timezone.utc).isoformat(),
         "closed_at": None, "exit_price": None, "pnl_quote": None, "pnl_nok": None,
@@ -384,28 +437,48 @@ def add_trade(sig, mode, equity, risk_pct, max_exposure_pct, friction_bps):
     persist_trades()
     return True, "Simulert handel åpnet."
 
+def realize_partial(trade, quantity_to_close, price, reason):
+    remaining = float(trade.get("remaining_qty", trade.get("quantity", 0)))
+    quantity_to_close = min(float(quantity_to_close), remaining)
+    if quantity_to_close <= 0:
+        return 0.0
+    direction = 1 if trade["side"] == "BUY" else -1
+    gross = (float(price) - float(trade["entry"])) * quantity_to_close * direction
+    costs = (float(trade["entry"]) + float(price)) * quantity_to_close * (float(trade["friction_bps"]) / 10000)
+    net = gross - costs
+    trade["realized_partial_quote"] = float(trade.get("realized_partial_quote", 0.0)) + net
+    trade["realized_partial_nok"] = float(trade.get("realized_partial_nok", 0.0)) + net * float(trade["fx_to_nok"])
+    trade["remaining_qty"] = max(0.0, remaining - quantity_to_close)
+    trade.setdefault("partial_exits", []).append({"quantity": quantity_to_close, "price": float(price),
+                                                    "pnl_quote": net, "reason": reason,
+                                                    "time": datetime.now(timezone.utc).isoformat()})
+    persist_trades()
+    return net
+
 def close_trade(trade_id, price, reason="Manuell lukking"):
     for t in st.session_state.trades:
         if t["id"] == trade_id and t["status"] == "OPEN":
+            remaining = float(t.get("remaining_qty", t.get("quantity", 0)))
             direction = 1 if t["side"] == "BUY" else -1
-            gross = (price-t["entry"]) * t["quantity"] * direction
-            # Approximate round-trip friction on entry and exit notional.
-            costs = (t["entry"] + price) * t["quantity"] * (t["friction_bps"] / 10000)
-            net = gross - costs
-            t["gross_pnl_quote"] = gross
+            gross = (float(price)-t["entry"]) * remaining * direction
+            costs = (t["entry"]+float(price)) * remaining * (t["friction_bps"]/10000)
+            final_net = gross-costs
+            total_net = float(t.get("realized_partial_quote", 0.0)) + final_net
+            t["gross_pnl_quote"] = float(t.get("realized_partial_quote", 0.0)) + gross
             t["costs_quote"] = costs
-            t["pnl_quote"] = net
-            t["pnl_nok"] = net * t["fx_to_nok"]
-            t["exit_price"] = price
+            t["pnl_quote"] = total_net
+            t["pnl_nok"] = total_net * t["fx_to_nok"]
+            t["exit_price"] = float(price)
             t["close_reason"] = reason
             t["closed_at"] = datetime.now(timezone.utc).isoformat()
+            t["remaining_qty"] = 0.0
             t["status"] = "CLOSED"
             persist_trades()
             return True
     return False
 
-st.title("📈 AI Trading Pro 5.0")
-st.caption("MTF-bekreftelse · Trade Plan med 3 kursmål · Samlet risikokontroll · SQLite-historikk · Backtesting")
+st.title("📈 AI Trading Pro 6.0")
+st.caption("Smart rangering · NVDA-strategimotor · Delvis gevinstsikring · Samlet risikokontroll · Backtesting")
 st.warning("SIMULERING ONLY: Ingen ordre sendes til eToro eller andre meglere. Yahoo Finance-data kan være forsinket eller mangelfull. Signalene er regelbaserte tekniske filtre, ikke en prediktiv AI-modell eller investeringsråd. Handler lagres i en lokal SQLite-database; vedvarende lagring avhenger av hosting-leverandørens disk.")
 
 with st.sidebar:
@@ -423,11 +496,11 @@ with st.sidebar:
     st.session_state.require_mtf_agreement = st.checkbox("Krev bekreftelse fra høyere tidsramme", value=True)
     min_adx = st.number_input("Minimum ADX for signal", min_value=10.0, max_value=40.0, value=18.0, step=1.0)
     st.metric("Risikobudsjett per handel", f"{equity*risk_pct/100:,.2f} NOK")
-    open_risk_now = sum(float(t.get("risk_nok", 0)) for t in open_trades())
+    open_risk_now = current_open_risk_nok()
     st.metric("Samlet åpen risiko", f"{open_risk_now:,.2f} NOK")
     st.caption("Risiko konverteres fra NOK til instrumentets noteringsvaluta. Valutakurs og friksjon er estimater; kontraktmultiplikatorer og faktiske meglerkostnader kan avvike.")
 
-tabs = st.tabs(["Oversikt", "AI Scanner", "Trade Plan", "Paper Trading", "Handelslogg", "Resultatanalyse", "Backtesting"])
+tabs = st.tabs(["Oversikt", "AI Scanner", "Trade Plan", "Paper Trading", "Handelslogg", "Resultatanalyse", "Backtesting", "NVDA Lab"])
 
 with tabs[0]:
     opened, closed = open_trades(), closed_trades()
@@ -440,7 +513,7 @@ with tabs[0]:
     st.metric("Realisert P/L i dag (UTC)", f"{daily_realized_pnl_nok():,.2f} NOK")
     st.subheader("Dagens beste muligheter")
     if st.session_state.qualified:
-        top = sorted(st.session_state.qualified, key=lambda r: abs(r["Score"]), reverse=True)[:3]
+        top = sorted(st.session_state.qualified, key=lambda r: r.get("Opportunity Score", opportunity_score(r)), reverse=True)[:3]
         st.dataframe(pd.DataFrame(top)[["Instrument","Signal","Score","Price","Currency","RSI","ADX"]], use_container_width=True, hide_index=True)
     else:
         st.info("Kjør en markedsskanning for å fylle listen over beste muligheter.")
@@ -460,12 +533,15 @@ with tabs[1]:
                 try:
                     result = scan_one(label, interval, min_adx)
                     if result:
+                        result["Opportunity Score"] = opportunity_score(result)
                         rows.append(result)
                 except Exception as exc:
                     st.caption(f"{label}: data utilgjengelig ({exc})")
         st.session_state.scan_results = rows
         st.session_state.qualified = [r for r in rows if r["Signal"] in ("BUY","SELL") and
                                       (not st.session_state.require_mtf_agreement or r.get("MTF Agreement") == "YES")]
+        for candidate in st.session_state.qualified:
+            candidate["Opportunity Score"] = opportunity_score(candidate)
         st.session_state.last_scan_time = datetime.now(timezone.utc).isoformat()
         if mode == "Automatisk Paper Trading":
             opened_count = 0
@@ -476,15 +552,15 @@ with tabs[1]:
             st.session_state.last_auto_opened = opened_count
     rows = st.session_state.scan_results
     if rows:
-        ordered = sorted(rows, key=lambda r: abs(r["Score"]), reverse=True)
-        st.dataframe(pd.DataFrame(ordered)[["Instrument","Signal","Score","Quality","MTF Bias","MTF Agreement","Price","Currency","RSI","ADX","ATR"]], use_container_width=True, hide_index=True)
+        ordered = sorted(rows, key=lambda r: r.get("Opportunity Score", opportunity_score(r)), reverse=True)
+        st.dataframe(pd.DataFrame(ordered)[["Instrument","Signal","Score","Quality","Opportunity Score","MTF Bias","MTF Agreement","Price","Currency","RSI","ADX","ATR"]], use_container_width=True, hide_index=True)
         if st.session_state.require_mtf_agreement:
             st.caption("MTF-filter er aktivt: bare BUY/SELL-signaler med YES i MTF Agreement vises som kvalifiserte og kan åpnes.")
         st.subheader("Kvalifiserte signaler")
         if st.session_state.qualified:
-            best = sorted(st.session_state.qualified, key=lambda r: (r.get("Quality") == "A", abs(r["Score"])), reverse=True)[:3]
-            st.dataframe(pd.DataFrame(best)[["Instrument","Signal","Score","Quality","MTF Bias","MTF Agreement","Price","Currency","RSI","ADX","Reasons"]], use_container_width=True, hide_index=True)
-            st.caption(f"Topp 3 rangeres etter kvalitet og score. Signal krever samstemt trend, MACD, kursstruktur, RSI og ADX ≥ {min_adx:.0f}. Når MTF-filteret er aktivert, må 4H/1W-trenden også støtte signalretningen.")
+            best = sorted(st.session_state.qualified, key=lambda r: r.get("Opportunity Score", opportunity_score(r)), reverse=True)[:3]
+            st.dataframe(pd.DataFrame(best)[["Instrument","Signal","Score","Quality","Opportunity Score","MTF Bias","MTF Agreement","Price","Currency","RSI","ADX","Reasons"]], use_container_width=True, hide_index=True)
+            st.caption(f"Topp 3 rangeres etter Opportunity Score (teknisk rangering, ikke predikert avkastning). Signal krever samstemt trend, MACD, kursstruktur, RSI og ADX ≥ {min_adx:.0f}. Når MTF-filteret er aktivert, må 4H/1W-trenden også støtte signalretningen.")
             if mode == "Automatisk Paper Trading":
                 st.info(f"Automatisk Paper Trading: {st.session_state.get('last_auto_opened', 0)} simulert(e) handel(er) åpnet ved siste skanning. Maks tre kandidater per skanning.")
         else:
@@ -539,12 +615,26 @@ with tabs[3]:
                 data = load_data(trade["Ticker"], interval)
                 if data.empty: continue
                 price = float(data["Close"].iloc[-1]); checked += 1
-                hit_stop = (trade["side"] == "BUY" and price <= trade["stop"]) or (trade["side"] == "SELL" and price >= trade["stop"])
-                hit_target = (trade["side"] == "BUY" and price >= trade["target"]) or (trade["side"] == "SELL" and price <= trade["target"])
+                is_buy = trade["side"] == "BUY"
+                hit_stop = (is_buy and price <= trade["stop"]) or ((not is_buy) and price >= trade["stop"])
+                hit_tp1 = (is_buy and price >= trade.get("tp1", float("inf"))) or ((not is_buy) and price <= trade.get("tp1", -float("inf")))
+                hit_tp2 = (is_buy and price >= trade.get("tp2", float("inf"))) or ((not is_buy) and price <= trade.get("tp2", -float("inf")))
+                hit_tp3 = (is_buy and price >= trade["target"]) or ((not is_buy) and price <= trade["target"])
                 if hit_stop:
-                    close_trade(trade["id"],trade["stop"],"Stop-loss"); closed_count += 1
-                elif hit_target:
-                    close_trade(trade["id"],trade["target"],"Take-profit"); closed_count += 1
+                    close_trade(trade["id"], trade["stop"], "Stop-loss / break-even"); closed_count += 1
+                else:
+                    original_qty = float(trade.get("quantity", 0))
+                    if hit_tp1 and not trade.get("tp1_done", False):
+                        realize_partial(trade, original_qty / 3, trade["tp1"], "TP1 – 1R")
+                        trade["tp1_done"] = True
+                        trade["stop"] = trade["entry"]
+                    if hit_tp2 and not trade.get("tp2_done", False) and trade.get("remaining_qty", 0) > 0:
+                        realize_partial(trade, original_qty / 3, trade["tp2"], "TP2 – 2R")
+                        trade["tp2_done"] = True
+                    if hit_tp3 and trade.get("remaining_qty", 0) > 0:
+                        close_trade(trade["id"], trade["target"], "TP3 – 3R"); closed_count += 1
+                    else:
+                        persist_trades()
             except Exception:
                 continue
         st.success(f"Kontrollerte {checked} posisjon(er). Lukket {closed_count} ved stop-loss eller take-profit.")
@@ -556,7 +646,8 @@ with tabs[3]:
         with st.container(border=True):
             st.markdown(f'**#{trade["id"]} · {trade["Instrument"]} · {trade["side"]}**')
             st.write(f'Inngang: {trade["entry"]:.5f} {trade["currency"]} · Stop: {trade["stop"]:.5f} · TP1: {trade.get("tp1", float("nan")):.5f} · TP2: {trade.get("tp2", float("nan")):.5f} · TP3: {trade["target"]:.5f}')
-            st.write(f'Størrelse: {trade["quantity"]:.5f} · Estimert risiko: {trade["risk_nok"]:.2f} NOK · Modus: {trade["mode"]}')
+            st.write(f'Opprinnelig størrelse: {trade["quantity"]:.5f} · Gjenstår: {trade.get("remaining_qty", trade["quantity"]):.5f} · Estimert risiko: {trade["risk_nok"]:.2f} NOK · Modus: {trade["mode"]}')
+            st.write(f'TP-status: TP1 {"✓" if trade.get("tp1_done") else "venter"} · TP2 {"✓" if trade.get("tp2_done") else "venter"} · Realisert delgevinst/tap: {trade.get("realized_partial_nok", 0.0):,.2f} NOK')
             if st.button(f'Lukk simulert handel #{trade["id"]}',key=f'close_{trade["id"]}'):
                 try:
                     data = load_data(trade["Ticker"],interval)
@@ -565,7 +656,7 @@ with tabs[3]:
                         st.success("Simulert handel lukket."); st.rerun()
                     else: st.error("Kunne ikke hente siste kurs. Handelen er fortsatt åpen.")
                 except Exception as exc: st.error(f"Kunne ikke lukke handelen: {exc}")
-    st.caption("TP1 og TP2 vises som planlagte referansenivåer; i denne versjonen realiseres ikke delvise uttak. Hele den simulerte posisjonen lukkes ved stop-loss, TP3 eller manuell lukking. Posisjoner kontrolleres bare når du trykker Oppdater – ingen kontinuerlig bakgrunnsovervåking.")
+    st.caption("Ved TP1 realiseres 1/3 og stop flyttes til inngang. Ved TP2 realiseres ytterligere 1/3. Resterende 1/3 lukkes ved TP3. Kontrollen skjer bare når du trykker Oppdater; dette er ikke kontinuerlig overvåking. Ved kursgap kan faktisk utførelse avvike.")
 
 with tabs[4]:
     st.subheader("Handelslogg")
@@ -576,7 +667,7 @@ with tabs[4]:
         cols = [c for c in ["id","Instrument","side","entry","stop","target","quantity","risk_nok","currency","status","mode","opened_at","closed_at","exit_price","pnl_nok","close_reason"] if c in log.columns]
         st.dataframe(log[cols],use_container_width=True,hide_index=True)
         st.download_button("Last ned komplett handelslogg (CSV)", log.to_csv(index=False).encode("utf-8"),
-                           file_name="ai_trading_pro_5_0_handelslogg.csv", mime="text/csv")
+                           file_name="ai_trading_pro_6_0_handelslogg.csv", mime="text/csv")
     st.caption("Handelsloggen lagres i SQLite på appens lokale disk. På hosting uten vedvarende disk kan databasen forsvinne ved omstart; bruk CSV-eksport som sikkerhetskopi.")
 
 with tabs[5]:
@@ -647,7 +738,48 @@ with tabs[6]:
             st.dataframe(bt_trades, use_container_width=True, hide_index=True)
             st.download_button("Last ned backtest-handelshistorikk (CSV)",
                                bt_trades.to_csv(index=False).encode("utf-8"),
-                               file_name="ai_trading_pro_5_0_backtest.csv",
+                               file_name="ai_trading_pro_6_0_backtest.csv",
                                mime="text/csv")
         else:
             st.info("Ingen handler oppfylte signalfilteret i den tilgjengelige historikken.")
+
+
+with tabs[7]:
+    st.subheader("NVDA Lab – dedikert strategi")
+    st.caption("Egen, strengere NVDA-vurdering. Dette er et regelbasert oppsett, ikke en prediksjonsmodell.")
+    nvda_interval = st.selectbox("NVDA-analyseintervall", ["15m", "1h", "1d"], index=1,
+        format_func=lambda x: {"15m":"15 minutter", "1h":"1 time", "1d":"1 dag"}[x], key="nvda_interval")
+    if st.button("Analyser NVDA", type="primary"):
+        with st.spinner("Analyserer NVDA-trend, momentum, volatilitet og høyere tidsramme..."):
+            st.session_state.nvda_result = nvda_strategy(nvda_interval, max(20.0, float(min_adx)))
+    nvda = st.session_state.get("nvda_result")
+    if nvda:
+        status = nvda.get("status")
+        if status == "BUY":
+            st.success(nvda["message"])
+        elif status == "SELL":
+            st.warning(nvda["message"])
+        else:
+            st.info(nvda.get("message", "Ingen NVDA-vurdering tilgjengelig."))
+        result = nvda.get("result")
+        if result:
+            a,b,c,d = st.columns(4)
+            a.metric("Signal", result["Signal"])
+            b.metric("Kurs", f'{result["Price"]:.2f} USD')
+            c.metric("RSI", f'{result["RSI"]:.1f}')
+            d.metric("ADX", f'{result["ADX"]:.1f}')
+            buy = result["Signal"] == "BUY"
+            entry, risk_distance = result["Price"], 1.5 * result["ATR"]
+            stop = entry-risk_distance if buy else entry+risk_distance
+            tp1 = entry+risk_distance if buy else entry-risk_distance
+            tp2 = entry+2*risk_distance if buy else entry-2*risk_distance
+            tp3 = entry+3*risk_distance if buy else entry-3*risk_distance
+            x,y,z,w = st.columns(4)
+            x.metric("Stop", f"{stop:.2f}")
+            y.metric("TP1", f"{tp1:.2f}")
+            z.metric("TP2", f"{tp2:.2f}")
+            w.metric("TP3", f"{tp3:.2f}")
+            st.write(f'MTF: **{result["MTF Bias"]}** · Bekreftelse: **{result["MTF Agreement"]}** · Teknisk rangering: **{result["Opportunity Score"]:.1f}**')
+            st.caption("NVDA-strategien bruker samme signalmotor som markedsskanneren, men krever minimum ADX 20, MTF-bekreftelse og unngår svært utstrakt RSI. Den har ikke dokumentert lønnsomhet før separat historisk testing.")
+    else:
+        st.info("Trykk Analyser NVDA for å hente siste tilgjengelige data.")
