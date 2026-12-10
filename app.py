@@ -9,7 +9,7 @@ import streamlit as st
 import yfinance as yf
 from streamlit_autorefresh import st_autorefresh
 
-st.set_page_config(page_title="AI Trading Pro 8.2", page_icon="📈", layout="wide")
+st.set_page_config(page_title="AI Trading Pro 9.0", page_icon="📈", layout="wide")
 
 ASSETS = {
     "NVDA": ("NVIDIA", "NVDA", "USD"),
@@ -449,31 +449,41 @@ def closed_trades():
     return [t for t in st.session_state.trades if t["status"] == "CLOSED"]
 
 def daily_realized_pnl_nok():
+    """Today's realized P/L without counting older partial exits again on final close."""
     today = datetime.now(timezone.utc).date()
     total = 0.0
     for trade in st.session_state.trades:
-        if trade.get("status") == "CLOSED":
-            stamp = trade.get("closed_at")
+        fx = float(trade.get("fx_to_nok", 1.0))
+        # Partial exits are timestamped individually and count on their own UTC date,
+        # regardless of whether the remaining position is still open or later closed.
+        for part in trade.get("partial_exits", []):
             try:
+                if datetime.fromisoformat(part["time"]).date() == today:
+                    total += float(part.get("pnl_quote", 0.0)) * fx
+            except (KeyError, TypeError, ValueError):
+                continue
+        # pnl_nok includes both partial exits and the final close. Subtract the
+        # partial component so only the final-close portion is attributed to closed_at.
+        if trade.get("status") == "CLOSED":
+            try:
+                stamp = trade.get("closed_at")
                 if stamp and datetime.fromisoformat(stamp).date() == today:
-                    total += float(trade.get("pnl_nok") or 0)
+                    partial_nok = float(trade.get("realized_partial_nok", 0.0))
+                    total += float(trade.get("pnl_nok") or 0.0) - partial_nok
             except (TypeError, ValueError):
                 pass
-        else:
-            for part in trade.get("partial_exits", []):
-                try:
-                    if datetime.fromisoformat(part["time"]).date() == today:
-                        total += float(part.get("pnl_quote", 0)) * float(trade.get("fx_to_nok", 1))
-                except (KeyError, TypeError, ValueError):
-                    continue
     return total
 
 def current_open_risk_nok():
     total = 0.0
     for trade in open_trades():
         remaining = float(trade.get("remaining_qty", trade.get("quantity", 0)))
-        stop_distance = abs(float(trade.get("entry", 0)) - float(trade.get("stop", 0)))
-        total += remaining * stop_distance * float(trade.get("fx_to_nok", 1))
+        entry = float(trade.get("entry", 0))
+        stop_distance = abs(entry - float(trade.get("stop", 0)))
+        # Include estimated round-trip friction in the risk budget.
+        bps = float(trade.get("friction_bps", 0.0)) / 10000
+        per_unit_cost = (entry + float(trade.get("stop", entry))) * bps
+        total += remaining * (stop_distance + per_unit_cost) * float(trade.get("fx_to_nok", 1))
     return total
 
 def add_trade(sig, mode, equity, risk_pct, max_exposure_pct, friction_bps):
@@ -501,10 +511,13 @@ def add_trade(sig, mode, equity, risk_pct, max_exposure_pct, friction_bps):
     target = entry + 2*atr if side == "BUY" else entry - 2*atr
     risk_budget_nok = equity * risk_pct / 100
     risk_budget_quote = risk_budget_nok / fx
-    qty_by_risk = risk_budget_quote / abs(entry-stop)
+    # Reserve for stop distance plus estimated entry/exit friction, not price risk alone.
+    round_trip_cost_per_unit = (entry + stop) * (friction_bps / 10000)
+    risk_per_unit_quote = abs(entry-stop) + round_trip_cost_per_unit
+    qty_by_risk = risk_budget_quote / risk_per_unit_quote
     qty_by_exposure = ((equity * max_exposure_pct / 100) / fx) / entry
     qty = min(qty_by_risk, qty_by_exposure)
-    estimated_risk_nok = qty * abs(entry-stop) * fx
+    estimated_risk_nok = qty * risk_per_unit_quote * fx
     max_total_open_risk = equity * float(st.session_state.get("max_total_open_risk_pct", 2.0)) / 100
     current_open_risk = current_open_risk_nok()
     if current_open_risk + estimated_risk_nok > max_total_open_risk:
@@ -663,7 +676,7 @@ def perform_market_scan(chosen, scan_interval, adx_floor, trading_mode,
     return len(rows), len(qualified_rows)
 
 
-st.title("📈 AI Trading Pro 8.2")
+st.title("📈 AI Trading Pro 9.0")
 st.caption("Automatisk overvåking · Smart rangering · NVDA-strategimotor · Varsler · Delvis gevinstsikring · Samlet risikokontroll · Backtesting")
 st.warning("SIMULERING ONLY: Ingen ordre sendes til eToro eller andre meglere. Yahoo Finance-data kan være forsinket eller mangelfull. Signalene er regelbaserte tekniske filtre, ikke en prediktiv AI-modell eller investeringsråd. Handler lagres i en lokal SQLite-database; vedvarende lagring avhenger av hosting-leverandørens disk.")
 
@@ -691,12 +704,13 @@ with st.sidebar:
     st.caption("Automatisk overvåking krever at appen er åpen. Dette er ikke push-varsling eller meglerutførelse.")
     min_adx = st.number_input("Minimum ADX for signal", min_value=10.0, max_value=40.0, value=18.0, step=1.0)
     st.metric("Risikobudsjett per handel", f"{equity*risk_pct/100:,.2f} NOK")
+    st.caption("Versjon 9.0 inkluderer estimert rundtur-friksjon i posisjonsstørrelsen og samlet åpen risiko.")
     open_risk_now = current_open_risk_nok()
     st.metric("Samlet åpen risiko", f"{open_risk_now:,.2f} NOK")
     st.caption("Risiko konverteres fra NOK til instrumentets noteringsvaluta. Valutakurs og friksjon er estimater; kontraktmultiplikatorer og faktiske meglerkostnader kan avvike.")
 
 if auto_refresh:
-    st_autorefresh(interval=int(refresh_seconds * 1000), key="ai_trading_pro_8_refresh")
+    st_autorefresh(interval=int(refresh_seconds * 1000), key="ai_trading_pro_9_refresh")
 
 if auto_refresh and auto_monitor and open_trades():
     with st.spinner("Kontrollerer åpne Paper Trading-handler..."):
@@ -783,7 +797,9 @@ with tabs[2]:
             st.error(f"Valutakurs for {sig['Currency']} til NOK er utilgjengelig. Størrelse kan ikke beregnes sikkert.")
         else:
             risk_nok = equity*risk_pct/100
-            qty = min((risk_nok/fx)/abs(entry-stop), ((equity*max_exposure/100)/fx)/entry)
+            estimated_round_trip_cost_per_unit = (entry + stop) * (friction_bps/10000)
+            risk_per_unit = abs(entry-stop) + estimated_round_trip_cost_per_unit
+            qty = min((risk_nok/fx)/risk_per_unit, ((equity*max_exposure/100)/fx)/entry)
             st.metric("Siste observerte kurs", f'{entry:.5f} {sig["Currency"]}')
             x,y,z,w = st.columns(4)
             x.metric("Stop-loss (1,5 ATR)", f"{stop:.5f}")
@@ -866,7 +882,7 @@ with tabs[4]:
         cols = [c for c in ["id","Instrument","side","entry","stop","target","quantity","risk_nok","currency","status","mode","opened_at","closed_at","exit_price","pnl_nok","close_reason"] if c in log.columns]
         st.dataframe(log[cols],use_container_width=True,hide_index=True)
         st.download_button("Last ned komplett handelslogg (CSV)", log.to_csv(index=False).encode("utf-8"),
-                           file_name="ai_trading_pro_8_1_handelslogg.csv", mime="text/csv")
+                           file_name="ai_trading_pro_9_0_handelslogg.csv", mime="text/csv")
     st.caption("Handelsloggen lagres i SQLite på appens lokale disk. På hosting uten vedvarende disk kan databasen forsvinne ved omstart; bruk CSV-eksport som sikkerhetskopi.")
 
 with tabs[5]:
@@ -937,7 +953,7 @@ with tabs[6]:
             st.dataframe(bt_trades, use_container_width=True, hide_index=True)
             st.download_button("Last ned backtest-handelshistorikk (CSV)",
                                bt_trades.to_csv(index=False).encode("utf-8"),
-                               file_name="ai_trading_pro_8_2_backtest.csv",
+                               file_name="ai_trading_pro_9_0_backtest.csv",
                                mime="text/csv")
         else:
             st.info("Ingen handler oppfylte signalfilteret i den tilgjengelige historikken.")
@@ -1026,6 +1042,6 @@ with tabs[8]:
         st.dataframe(table.drop(columns=["Rangering (trening)"]), use_container_width=True, hide_index=True)
         st.caption("Viktig: Beste oppsett rangeres utelukkende etter treningsperioden. Testperioden brukes bare som en uavhengig kontroll; appen bytter ikke til en annen parameterkombinasjon basert på testresultatet. Indikatorene i testperioden får historiske oppvarmingsdata, men ingen handler åpnes før testgrensen. Resultatene er historiske simuleringer, ikke garanti for fremtidig avkastning. Kostnader, spread, slippage, valuta og Yahoo Finance-data kan avvike fra faktisk handel.")
         st.download_button("Last ned NVDA-optimalisering (CSV)", table.to_csv(index=False).encode("utf-8"),
-                           file_name="ai_trading_pro_8_2_nvda_optimizer.csv", mime="text/csv")
+                           file_name="ai_trading_pro_9_0_nvda_optimizer.csv", mime="text/csv")
     else:
         st.info("Velg intervall og kjør optimaliseringen for å sammenligne NVDA-oppsett på historiske data.")
